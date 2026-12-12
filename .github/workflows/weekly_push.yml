@@ -1,13 +1,36 @@
 name: 每周作文素材推送
 
+# GitHub 免费定时任务是"尽力而为"，高峰期可能延迟数小时甚至被丢弃。
+# 因此这里放多个时间点兜底：只要其中任意一次跑成功，本周就算送达；
+# 后续时间点会被"本周已推送"检查自动跳过，不会重复发送。
 on:
-  # 定时任务：UTC 12:20 = 北京时间 20:20，星期 5 = 每周五
   schedule:
+    # 主时段：周五 20:20（北京时间）。UTC 12:20 = 北京 20:20
     - cron: "20 12 * * 5"
-  # 允许手动触发，用于测试（不用等周五）
+    # 兜底 1：周五 22:43（北京）
+    - cron: "43 14 * * 5"
+    # 兜底 2：周六 02:43（北京）
+    - cron: "43 18 * * 5"
+    # 兜底 3：周六 08:13（北京）
+    - cron: "13 0 * * 6"
+    # 兜底 4：周六 14:13（北京）
+    - cron: "13 6 * * 6"
+    # 兜底 5：周六 20:13（北京）—— 保证周五漏跑时周六也能补上
+    - cron: "20 12 * * 6"
+  # 手动触发，用于测试
   workflow_dispatch:
+    inputs:
+      force:
+        description: "强制推送（忽略「本周已推送过」的检查）"
+        type: boolean
+        default: false
 
-# 需要写权限：每次生成后要把用过的人物记进 history.json，实现"反重复"
+# 同一时间只允许一个实例在跑，避免两个兜底时段并发导致重复推送
+concurrency:
+  group: weekly-essay-push
+  cancel-in-progress: false
+
+# 需要写权限：每次生成后要把用过的人物记进 history.json
 permissions:
   contents: write
 
@@ -21,15 +44,71 @@ jobs:
       - name: 把代码下载到运行环境
         uses: actions/checkout@v4
 
+      # 幂等检查：同一周只发一次。多个兜底时段靠这一步避免重复。
+      - name: 检查本周是否已推送过
+        id: guard
+        env:
+          FORCE: ${{ inputs.force }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          from datetime import datetime, timedelta, timezone
+
+          cn = timezone(timedelta(hours=8))
+          out = os.environ.get("GITHUB_OUTPUT", "")
+
+          def emit(skip: bool, why: str):
+              print(why)
+              if out:
+                  with open(out, "a", encoding="utf-8") as f:
+                      f.write(f"skip={'true' if skip else 'false'}\n")
+
+          if (os.environ.get("FORCE") or "").lower() == "true":
+              emit(False, "强制模式：跳过本周去重检查")
+              sys.exit(0)
+
+          last = None
+          if os.path.exists("history.json"):
+              try:
+                  data = json.load(open("history.json", encoding="utf-8"))
+                  dates = [d.get("date", "") for d in data
+                           if isinstance(d, dict) and d.get("date")]
+                  if dates:
+                      last = max(dates)
+              except Exception as e:
+                  print(f"读取 history.json 失败（按未推送处理）：{e}")
+
+          now = datetime.now(cn)
+          if last:
+              try:
+                  ld = datetime.strptime(last, "%Y-%m-%d").replace(tzinfo=cn)
+                  age = (now - ld).days
+                  print(f"最近一次成功推送：{last}（{age} 天前）")
+                  # 4 天内已经发过 => 本周已送达，本次跳过
+                  if age < 4:
+                      emit(True, "本周已送达过，本次跳过（不重复推送）")
+                      sys.exit(0)
+                  print("已超过 4 天，判定为本周尚未推送，继续执行")
+              except Exception as e:
+                  print(f"解析日期失败（继续执行）：{e}")
+          else:
+              print("没有历史记录，判定为本周尚未推送")
+
+          emit(False, "开始生成本周素材")
+          PY
+
       - name: 安装 Python
+        if: steps.guard.outputs.skip != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
       - name: 安装依赖（只有 requests 一个）
+        if: steps.guard.outputs.skip != 'true'
         run: pip install -r requirements.txt
 
       - name: 生成并推送作文素材
+        if: steps.guard.outputs.skip != 'true'
         env:
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
